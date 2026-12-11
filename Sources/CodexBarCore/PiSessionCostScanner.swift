@@ -198,6 +198,7 @@ enum PiSessionCostScanner {
             || cache.lastScanUnixMs == 0
             || nowMs - cache.lastScanUnixMs > refreshMs
         var scanIsComplete = roots.allSatisfy(\.resolutionIsComplete)
+        var scannedFiles = cache.files
 
         if shouldRefresh {
             try checkCancellation?()
@@ -236,6 +237,7 @@ enum PiSessionCostScanner {
                         checkCancellation: checkCancellation))
                 scanIsComplete = scanIsComplete && fileIsComplete
             }
+            scannedFiles = cache.files
             try checkCancellation?()
 
             if scanIsComplete {
@@ -296,6 +298,18 @@ enum PiSessionCostScanner {
             cache.lastScanUnixMs = nowMs
             try checkCancellation?()
             PiSessionCostCacheIO.save(cache: cache, cacheRoot: options.cacheRoot, calendar: range.calendar)
+        } else if shouldRefresh, !windowExpanded, !pricingChanged, !invalidCache,
+                  scannedFiles != cacheBeforeScan.files, cache.files == scannedFiles || sessionRootsChanged
+        {
+            // Keep per-file parse progress from an incomplete scan without advancing the scan's
+            // freshness or scope. Otherwise every retry re-reads all history changed since the last
+            // complete scan. Window and pricing changes force a reparse, so their progress is not kept.
+            // A load inside the refresh interval trusts the stored report when every file matches, so
+            // the report must come from these files unless the unchanged roots fingerprint forces a refresh.
+            var progress = cache
+            progress.files = scannedFiles
+            try checkCancellation?()
+            PiSessionCostCacheIO.save(cache: progress, cacheRoot: options.cacheRoot, calendar: range.calendar)
         }
         // Provider-specific by design: Pi aggregates native vendor mirrors and standalone Bedrock sessions.
         let lastScanAt = cache.lastScanUnixMs > 0
@@ -602,11 +616,19 @@ enum PiSessionCostScanner {
         let mtimeUnixMs: Int64
         let size: Int64
 
+        /// Bytes between `parsedBytes` and `size` are an unterminated record from an active writer.
+        /// They are re-read once the file changes, so an unchanged file is current without them.
         func matches(_ cached: PiSessionFileUsage) -> Bool {
             cached.fileIdentity == self.fileIdentity &&
                 cached.mtimeUnixMs == self.mtimeUnixMs &&
                 cached.size == self.size &&
-                cached.parsedBytes == cached.size
+                cached.parsedBytes <= cached.size
+        }
+
+        /// The file kept its identity and only grew while it was read, so the snapshot's bytes are intact.
+        func isAppendOnlyPredecessor(of current: SessionFileMetadata) -> Bool {
+            current.fileIdentity == self.fileIdentity &&
+                (current.size > self.size || (current.size == self.size && current.mtimeUnixMs == self.mtimeUnixMs))
         }
     }
 
@@ -764,11 +786,18 @@ enum PiSessionCostScanner {
             return true
         }
 
+        /// Reads stop at the size observed here. Bytes appended during the read belong to the next scan.
+        func fileIsIntactAfterRead() -> Bool {
+            guard let current = self.sessionFileMetadata(at: fileURL) else { return false }
+            return metadata.isAppendOnlyPredecessor(of: current)
+        }
+
+        // A same-size change resumes only over a retained unterminated tail; otherwise it is an in-place rewrite.
         if !context.forceRescan,
            let cached,
            cached.fileIdentity == fileIdentity,
            !cached.requiresFullReparseOnChange,
-           size > cached.size,
+           size > cached.size || (size == cached.size && cached.parsedBytes < cached.size),
            cached.parsedBytes > 0,
            cached.parsedBytes <= size
         {
@@ -776,11 +805,12 @@ enum PiSessionCostScanner {
                 fileURL: fileURL,
                 range: context.range,
                 startOffset: cached.parsedBytes,
+                endOffset: size,
                 initialSessionID: cached.sessionID,
                 initialModelContext: cached.lastModelContext,
                 pricingContext: context.pricingContext,
                 checkCancellation: context.checkCancellation)
-            guard delta.isComplete, self.sessionFileMetadata(at: fileURL) == metadata else { return false }
+            guard delta.isComplete, fileIsIntactAfterRead() else { return false }
             guard let merged = self.mergedContributions(existing: cached.contributions, delta: delta.contributions),
                   let mergedUnkeyed = self.mergedContributions(
                       existing: cached.unkeyedContributions,
@@ -807,9 +837,10 @@ enum PiSessionCostScanner {
         let parsed = try self.parsePiSessionFile(
             fileURL: fileURL,
             range: context.range,
+            endOffset: size,
             pricingContext: context.pricingContext,
             checkCancellation: context.checkCancellation)
-        guard parsed.isComplete, self.sessionFileMetadata(at: fileURL) == metadata else { return false }
+        guard parsed.isComplete, fileIsIntactAfterRead() else { return false }
 
         storeFileUsage(PiSessionFileUsage(
             mtimeUnixMs: mtimeMs,
@@ -830,6 +861,7 @@ enum PiSessionCostScanner {
         fileURL: URL,
         range: CostUsageScanner.CostUsageDayRange,
         startOffset: Int64 = 0,
+        endOffset: Int64,
         initialSessionID: String? = nil,
         initialModelContext: PiModelContext? = nil,
         pricingContext: ModelsDevPricingContext? = nil,
@@ -882,6 +914,7 @@ enum PiSessionCostScanner {
                 offset: startOffset,
                 maxLineBytes: Self.maxLineBytes,
                 prefixBytes: Self.maxLineBytes,
+                maxBytesToRead: max(0, endOffset - startOffset),
                 checkCancellation: checkCancellation,
                 onLine: { line in
                     guard !line.bytes.isEmpty else { return }
@@ -977,15 +1010,8 @@ enum PiSessionCostScanner {
                             entryID: self.entryIdentifier(from: object))
                     }
                 })
-            // A scan can stop at the last complete newline while an active writer leaves a
-            // partial JSON object at EOF. The committed offset then trails the file size, so
-            // keep the cache incomplete and retry the tail on a later refresh.
-            let observedFileSize = (try? FileManager.default
-                .attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?
-                            .int64Value
-            if observedFileSize != parsedBytes {
-                isComplete = false
-            }
+            // An active writer can leave an unterminated record at the end of the read. The
+            // committed offset then stops at the last complete record, and the next scan resumes there.
         } catch is CancellationError {
             throw CancellationError()
         } catch {

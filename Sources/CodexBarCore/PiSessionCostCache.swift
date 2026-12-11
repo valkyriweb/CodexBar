@@ -62,7 +62,7 @@ struct PiSessionCostCache: Codable {
     }
 }
 
-struct PiSessionFileUsage: Codable {
+struct PiSessionFileUsage: Codable, Equatable {
     var mtimeUnixMs: Int64
     var size: Int64
     var parsedBytes: Int64
